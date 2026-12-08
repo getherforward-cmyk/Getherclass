@@ -293,7 +293,8 @@ const firebaseConfig = {
 
 const fb = initializeApp(firebaseConfig), auth = getAuth(fb), db = getFirestore(fb);
 const S = {tab:"dash",debts:[],mf:"all",ev:[],cm:new Date(), user:null, student:JSON.parse(localStorage.getItem("gc_student")||"null"),
-  hw:[], students:[], rounds:[], pays:[], ledger:[], courses:[], coursesLoaded:false, q:"", f:"all", moTab:"status", roundId:"", msearch:""};
+  hw:[], students:[], rounds:[], pays:[], ledger:[], courses:[], coursesLoaded:false, q:"", f:"all", moTab:"status", roundId:"", msearch:"",
+  loadedCollections:new Set(), reminderOpen:false};
 const $ = s => document.querySelector(s);
 // Theme preference is local to this device; it does not affect shared class data.
 const themeKey="getherclass-theme";
@@ -312,7 +313,10 @@ const guard = fn => async (...a)=>{try{await fn(...a)}catch(e){toast("ทำไ�
 
 /* ---------- realtime data ---------- */
 const sub = (name,key,ord) => onSnapshot(collection(db,name),snap=>{
-  S[key]=snap.docs.map(d=>({id:d.id,...d.data()})).sort(ord||(()=>0));
+  // Snapshot callbacks arrive independently. Track the first snapshot so payment
+  // reminders never run against partially loaded classroom data.
+  S[key]=snap.docs.map(d=>({ ...d.data(), id:d.id })).sort(ord||(()=>0));
+  S.loadedCollections.add(key);
   if(["pays","rounds","students","debts"].includes(key)) checkReminder();
   if(S.debtOpen&&["debts","pays","rounds","students"].includes(key)) debtModal(S.debtOpen);
   render();
@@ -391,7 +395,7 @@ function studentLogin(){
     const st=S.students.find(x=>String(x.sid).trim()===id||String(x.id)===id);
     if(!st) return $("#lg-err").textContent="ไม่พบเลขประจำตัว "+id+" — ให้ผู้แก้ไขตรวจสอบรายชื่อนักเรียน";
     S.student={sid:String(st.sid),nick:st.nick||"",name:st.name||""};
-    localStorage.setItem("gc_student",JSON.stringify(S.student));closeModal();render();
+    localStorage.setItem("gc_student",JSON.stringify(S.student));closeModal();render();checkReminder(true);
   });
   $("#go").onclick=go;$("#sid").onkeydown=e=>{if(e.key==="Enter")go()};$("#cl").onclick=closeModal;setTimeout(()=>$("#sid").focus(),50);
 }
@@ -408,16 +412,27 @@ function adminModal(){
     await setDoc(doc(db,"admins",e),{addedBy:me,at:serverTimestamp()});toast("เพิ่มผู้แก้ไขแล้ว ✅")});
   document.querySelectorAll("[data-adel]").forEach(b=>b.onclick=guard(async()=>{if(confirm("ลบสิทธิ์ของ "+b.dataset.adel+" ?"))await deleteDoc(doc(db,"admins",b.dataset.adel))}));
 }
-function closeModal(){S.admOpen=false;S.debtOpen=null;$("#modal").classList.remove("show")}
+function closeModal(){S.admOpen=false;S.debtOpen=null;S.reminderOpen=false;$("#modal").classList.remove("show")}
 
 /* ---------- reminder mascot ---------- */
 let shown=false;
 const rs=r=>r.start||r.due;
 function owed(sid){return S.rounds.filter(r=>rs(r)&&new Date(rs(r)+"T00:00")<=today()&&payOf(r.id,sid)!=="paid")}
 function checkReminder(force){
-  if(!S.student||(shown&&!force)||(!S.rounds.length&&!S.debts.length)) return;
-  const o=owedOf(S.student.sid);if(!o.total) return;
-  shown=true;const names=[...o.rounds.filter(x=>x.k!=="pending").map(x=>esc(x.r.title)),...(o.debts.length?["ยอดพิเศษ"]:[])];
+  // Wait until all sources used by owedOf() have delivered their first snapshot.
+  // Otherwise rounds may arrive before payments and create a false unpaid warning.
+  const required=["rounds","pays","students","debts"];
+  if(!required.every(k=>S.loadedCollections.has(k))) return;
+  if(!S.student||(!S.rounds.length&&!S.debts.length)) return;
+  const o=owedOf(S.student.sid);
+  if(!o.total){
+    if(S.reminderOpen) closeModal();
+    shown=false;
+    return;
+  }
+  if(shown&&!force) return;
+  shown=true;S.reminderOpen=true;
+  const names=[...o.rounds.filter(x=>x.k!=="pending").map(x=>esc(x.r.title)),...(o.debts.length?["ยอดพิเศษ"]:[])];
   modal(`<div class="mascot">${mascot("sad",130)}</div><h3>${esc(S.student.nick||S.student.name)} ยังค้างเงินห้องอยู่นะ</h3>
   <p>${names.join(", ")}<br><b>รวม ${baht(o.total)}</b></p>
   <p class="meta">จ่ายแล้วกด “ฉันจ่ายแล้ว” ในหน้าเงินห้อง หรือจ่ายทีเดียวกับผู้แก้ไข</p>
